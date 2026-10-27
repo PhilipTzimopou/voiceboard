@@ -15,6 +15,8 @@ final class Recorder {
     var onSamples: ([Int16]) -> Void = { _ in }
 
     private var engine: AVAudioEngine?
+    private var configurationObserver: NSObjectProtocol?
+    private var restarts = 0
     private var samples: [Int16] = []
     private var peak: Float = 0
     private let lock = NSLock()
@@ -22,7 +24,9 @@ final class Recorder {
 
     /// deviceUID: το μικρόφωνο που διάλεξες στις Ρυθμίσεις· nil = η προεπιλογή του συστήματος.
     func start(deviceUID: String?) throws {
+        stopEngine()
         lock.lock(); samples.removeAll(keepingCapacity: true); peak = 0; lock.unlock()
+        restarts = 0
 
         let engine = AVAudioEngine()
         let input = engine.inputNode
@@ -31,7 +35,26 @@ final class Recorder {
                                               &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size))
             if status != noErr { Log.write("Δεν επιλέχθηκε το μικρόφωνο (\(status)), χρησιμοποιώ την προεπιλογή") }
         }
-        let inputFormat = input.outputFormat(forBus: 0)
+        // Η αλλαγή μικροφώνου (και τα AirPods, που πέφτουν από 48 σε 24 kHz μόλις ανοίξει το μικρόφωνό τους)
+        // σταματά το engine λίγο μετά την εκκίνηση, χωρίς σφάλμα. Τότε το ξαναξεκινάμε με το νέο format
+        // και κρατάμε όσο ήχο έχει ήδη έρθει.
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            guard let self, self.engine === engine, !engine.isRunning, self.restarts < 5 else { return }
+            self.restarts += 1
+            Log.write("Το μικρόφωνο σταμάτησε μετά από αλλαγή ρύθμισης, ξαναξεκινά (\(Int(engine.inputNode.inputFormat(forBus: 0).sampleRate)) Hz)")
+            do { try self.run(engine) } catch { Log.write("Δεν ξαναξεκίνησε το μικρόφωνο: \(error.localizedDescription)") }
+        }
+        self.engine = engine
+        do { try run(engine) } catch { stopEngine(); throw error }
+    }
+
+    private func run(_ engine: AVAudioEngine) throws {
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        // Το πραγματικό format του μικροφώνου. Μετά την αλλαγή συσκευής το outputFormat κρατά ακόμα το format
+        // της προηγούμενης (π.χ. 24 kHz των AirPods ενώ το μικρόφωνο του Mac είναι 48 kHz) και το installTap κρασάρει.
+        let inputFormat = input.inputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw VoiceError("Δεν βρέθηκε μικρόφωνο")
         }
@@ -73,15 +96,20 @@ final class Recorder {
 
         engine.prepare()
         try engine.start()
-        self.engine = engine
     }
 
-    func stop() -> Recording {
+    private func stopEngine() {
+        if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
+        configurationObserver = nil
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
         }
         engine = nil
+    }
+
+    func stop() -> Recording {
+        stopEngine()
         lock.lock()
         let captured = samples
         let capturedPeak = peak
