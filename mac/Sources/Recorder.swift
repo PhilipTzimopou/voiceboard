@@ -1,9 +1,11 @@
 import AVFoundation
-import AudioToolbox
+import CoreMedia
 
-/// Ηχογραφεί από το τρέχον μικρόφωνο σε 16 kHz, μονοφωνικό, 16-bit, και φτιάχνει WAV.
-/// Νέο AVAudioEngine σε κάθε ηχογράφηση, ώστε να ακολουθεί όποιο μικρόφωνο είναι ενεργό εκείνη τη στιγμή.
-final class Recorder {
+/// Ηχογραφεί από το μικρόφωνο σε 16 kHz, μονοφωνικό, 16-bit, και φτιάχνει WAV.
+/// Ανοίγει μόνο το μικρόφωνο που διάλεξες, με AVCaptureSession. Το AVAudioEngine έδενε την ηχογράφηση
+/// με την προεπιλογή του συστήματος (είσοδος και έξοδος μαζί): με Bluetooth ακουστικά άνοιγε το δικό τους
+/// μικρόφωνο, αγνοούσε την επιλογή σου και συχνά δεν έδινε καθόλου ήχο.
+final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     struct Recording {
         let wav: Data
         let duration: Double
@@ -14,9 +16,9 @@ final class Recorder {
     /// Κάθε νέο κομμάτι ήχου (16 kHz, 16-bit), στο νήμα του ήχου. Το χρησιμοποιεί η αποστολή σε κομμάτια.
     var onSamples: ([Int16]) -> Void = { _ in }
 
-    private var engine: AVAudioEngine?
-    private var configurationObserver: NSObjectProtocol?
-    private var restarts = 0
+    private var session: AVCaptureSession?
+    private var errorObserver: NSObjectProtocol?
+    private let queue = DispatchQueue(label: "com.philiptzimopou.voiceboard.recorder")
     private var samples: [Int16] = []
     private var peak: Float = 0
     private let lock = NSLock()
@@ -24,92 +26,77 @@ final class Recorder {
 
     /// deviceUID: το μικρόφωνο που διάλεξες στις Ρυθμίσεις· nil = η προεπιλογή του συστήματος.
     func start(deviceUID: String?) throws {
-        stopEngine()
+        stopSession()
         lock.lock(); samples.removeAll(keepingCapacity: true); peak = 0; lock.unlock()
-        restarts = 0
 
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        if let deviceUID, var deviceID = AudioDevices.deviceID(forUID: deviceUID), let unit = input.audioUnit {
-            let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                              &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size))
-            if status != noErr { Log.write("Δεν επιλέχθηκε το μικρόφωνο (\(status)), χρησιμοποιώ την προεπιλογή") }
+        var device = deviceUID.flatMap { AVCaptureDevice(uniqueID: $0) }
+        if device == nil {
+            if deviceUID != nil { Log.write("Δεν βρέθηκε το μικρόφωνο που διάλεξες, χρησιμοποιώ την προεπιλογή") }
+            device = AVCaptureDevice.default(for: .audio)
         }
-        // Η αλλαγή μικροφώνου (και τα AirPods, που πέφτουν από 48 σε 24 kHz μόλις ανοίξει το μικρόφωνό τους)
-        // σταματά το engine λίγο μετά την εκκίνηση, χωρίς σφάλμα. Τότε το ξαναξεκινάμε με το νέο format
-        // και κρατάμε όσο ήχο έχει ήδη έρθει.
-        configurationObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-            guard let self, self.engine === engine, !engine.isRunning, self.restarts < 5 else { return }
-            self.restarts += 1
-            Log.write("Το μικρόφωνο σταμάτησε μετά από αλλαγή ρύθμισης, ξαναξεκινά (\(Int(engine.inputNode.inputFormat(forBus: 0).sampleRate)) Hz)")
-            do { try self.run(engine) } catch { Log.write("Δεν ξαναξεκίνησε το μικρόφωνο: \(error.localizedDescription)") }
+        guard let device else { throw VoiceError("Δεν βρέθηκε μικρόφωνο") }
+
+        let session = AVCaptureSession()
+        let input = try AVCaptureDeviceInput(device: device)
+        guard session.canAddInput(input) else { throw VoiceError("Δεν άνοιξε το μικρόφωνο «\(device.localizedName)»") }
+        session.addInput(input)
+
+        // Το AVCaptureAudioDataOutput κάνει τη μετατροπή: ό,τι format κι αν έχει το μικρόφωνο, παίρνουμε 16 kHz, 16-bit.
+        let output = AVCaptureAudioDataOutput()
+        output.audioSettings = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        output.setSampleBufferDelegate(self, queue: queue)
+        guard session.canAddOutput(output) else { throw VoiceError("Δεν στήθηκε η μετατροπή ήχου") }
+        session.addOutput(output)
+
+        errorObserver = NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: .main) { note in
+            let error = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            Log.write("Σφάλμα μικροφώνου «\(device.localizedName)»: \(error?.localizedDescription ?? "άγνωστο")")
         }
-        self.engine = engine
-        do { try run(engine) } catch { stopEngine(); throw error }
+        self.session = session
+        session.startRunning()
     }
 
-    private func run(_ engine: AVAudioEngine) throws {
-        let input = engine.inputNode
-        input.removeTap(onBus: 0)
-        // Το πραγματικό format του μικροφώνου. Μετά την αλλαγή συσκευής το outputFormat κρατά ακόμα το format
-        // της προηγούμενης (π.χ. 24 kHz των AirPods ενώ το μικρόφωνο του Mac είναι 48 kHz) και το installTap κρασάρει.
-        let inputFormat = input.inputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            throw VoiceError("Δεν βρέθηκε μικρόφωνο")
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        let count = CMBlockBufferGetDataLength(block) / MemoryLayout<Int16>.size
+        guard count > 0 else { return }
+        var chunk = [Int16](repeating: 0, count: count)
+        let status = chunk.withUnsafeMutableBytes {
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!)
         }
-        guard let outputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate,
-                                               channels: 1, interleaved: true),
-              let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
-            throw VoiceError("Δεν στήθηκε η μετατροπή ήχου")
-        }
+        guard status == kCMBlockBufferNoErr else { return }
 
-        input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
-            guard let self else { return }
-            var level: Float = 0
-            if let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 {
-                var sum: Float = 0
-                for i in 0..<Int(buffer.frameLength) { sum += channel[i] * channel[i] }
-                level = (sum / Float(buffer.frameLength)).squareRoot()
-            }
+        var sum: Float = 0
+        for sample in chunk { let value = Float(sample) / 32768; sum += value * value }
+        let level = (sum / Float(count)).squareRoot()
 
-            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * self.sampleRate / inputFormat.sampleRate + 64)
-            guard let converted = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else { return }
-            var supplied = false
-            var error: NSError?
-            converter.convert(to: converted, error: &error) { _, status in
-                if supplied { status.pointee = .noDataNow; return nil }
-                supplied = true
-                status.pointee = .haveData
-                return buffer
-            }
-            if let data = converted.int16ChannelData?[0], converted.frameLength > 0 {
-                let chunk = UnsafeBufferPointer(start: data, count: Int(converted.frameLength))
-                self.lock.lock()
-                self.samples.append(contentsOf: chunk)
-                self.onSamples(Array(chunk))
-                self.peak = max(self.peak, level)
-                self.lock.unlock()
-            }
-            DispatchQueue.main.async { self.onLevel(level) }
-        }
-
-        engine.prepare()
-        try engine.start()
+        lock.lock()
+        samples.append(contentsOf: chunk)
+        onSamples(chunk)
+        peak = max(peak, level)
+        lock.unlock()
+        DispatchQueue.main.async { self.onLevel(level) }
     }
 
-    private func stopEngine() {
-        if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
-        configurationObserver = nil
-        if let engine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-        }
-        engine = nil
+    private func stopSession() {
+        if let errorObserver { NotificationCenter.default.removeObserver(errorObserver) }
+        errorObserver = nil
+        session?.stopRunning()
+        session = nil
     }
 
     func stop() -> Recording {
-        stopEngine()
+        stopSession()
         lock.lock()
         let captured = samples
         let capturedPeak = peak
